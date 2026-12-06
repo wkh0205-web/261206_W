@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>똥 피하기</title>
+<style>
+  body { margin:0; background:radial-gradient(circle at 50% 30%, #2b2350, #0f0c1f);
+         color:#eee; font-family:sans-serif; min-height:100vh;
+         display:flex; flex-direction:column; align-items:center; justify-content:center; }
+  h1 { margin:6px 0 2px; font-size:26px; letter-spacing:2px;
+       background:linear-gradient(90deg,#ffd166,#ff6b9d,#7bdff2); -webkit-background-clip:text; color:transparent; }
+  #info { margin:4px; font-size:14px; opacity:.8; }
+  #diff { margin:6px 0 8px; display:flex; gap:6px; }
+  #diff button { background:#241d40; color:#eee; border:2px solid #4a3f75; border-radius:20px;
+                 padding:6px 14px; font-size:15px; cursor:pointer; transition:.15s; }
+  #diff button:hover:not(:disabled) { transform:translateY(-2px); }
+  #diff button.on { border-color:#ffd166; background:#3d2f6b; box-shadow:0 0 12px #ffd16688; }
+  #diff button:disabled { opacity:.4; cursor:default; }
+  canvas { border-radius:14px; max-width:calc(100vw - 32px); max-height:calc(100vh - 150px);
+           aspect-ratio:400/560; touch-action:none;
+           box-shadow:0 0 40px #7b5cff55, 0 0 0 3px #4a3f75; }
+</style>
+</head>
+<body>
+<h1>💩 똥 피하기 💩</h1>
+<div id="info">←/→ 또는 터치로 이동 · ⭐ 먹으면 점수 · ❤️ 먹으면 목숨 · 🛡️ 무적</div>
+<div id="diff">
+  <button data-d="easy">😊 쉬움 (1)</button>
+  <button data-d="normal" class="on">😎 보통 (2)</button>
+  <button data-d="hard">🔥 어려움 (3)</button>
+</div>
+<canvas id="c" width="400" height="560"></canvas>
+<script>
+const c = document.getElementById('c'), ctx = c.getContext('2d');
+const W = c.width, H = c.height;
+
+const DIFF = {
+  easy:   { name: '😊 쉬움',   spawn: 0.6, speed: 0.7, ramp: 1000 },
+  normal: { name: '😎 보통',   spawn: 1.0, speed: 1.0, ramp: 500 },
+  hard:   { name: '🔥 어려움', spawn: 1.6, speed: 1.4, ramp: 300 },
+};
+let diff = 'normal';
+const bestBy = { easy: 0, normal: 0, hard: 0 };
+let player, things, parts, texts, score, lives, shield, combo, shake, flash, running = false, over = false;
+let keys = {}, touchX = null, t = 0;
+
+// 배경 별
+const stars = Array.from({ length: 70 }, () => ({
+  x: Math.random() * W, y: Math.random() * H, s: Math.random() * 2 + .5, v: Math.random() * .8 + .2 }));
+
+// 효과음 (Web Audio)
+let ac;
+function beep(f, d = .1, type = 'square', vol = .05, slide = 0) {
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type; o.frequency.value = f;
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, ac.currentTime + d);
+    g.gain.value = vol; g.gain.exponentialRampToValueAtTime(.0001, ac.currentTime + d);
+    o.connect(g).connect(ac.destination); o.start(); o.stop(ac.currentTime + d);
+  } catch (e) {}
+}
+
+// 난이도 버튼
+const buttons = document.querySelectorAll('#diff button');
+function setDiff(d) {
+  if (running) return;
+  diff = d; buttons.forEach(b => b.classList.toggle('on', b.dataset.d === d));
+  beep(660, .06);
+}
+buttons.forEach(b => b.addEventListener('click', () => { setDiff(b.dataset.d); b.blur(); }));
+function lockButtons(l) { buttons.forEach(b => b.disabled = l); }
+
+function reset() {
+  player = { x: W / 2, y: H - 50, vx: 0, r: 20, hurt: 0 };
+  things = []; parts = []; texts = [];
+  score = 0; lives = 3; shield = 0; combo = 0; shake = 0; flash = 0;
+  running = true; over = false; lockButtons(true);
+  beep(440, .08); setTimeout(() => beep(880, .12), 90);
+}
+
+function burst(x, y, color, n = 14, sp = 4) {
+  for (let i = 0; i < n; i++) {
+    const a = Math.random() * Math.PI * 2, v = Math.random() * sp + 1;
+    parts.push({ x, y, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 1, life: 1, color, s: Math.random() * 4 + 2 });
+  }
+}
+function popText(x, y, txt, color) { texts.push({ x, y, txt, color, life: 1 }); }
+
+function spawn(level, D) {
+  const r = Math.random();
+  let kind = 'poop';
+  if (r < .035) kind = 'heart';
+  else if (r < .07) kind = 'shield';
+  else if (r < .25) kind = 'star';
+  const s = kind === 'poop' ? 26 + Math.random() * 18 : 28;
+  things.push({
+    kind, x: s / 2 + Math.random() * (W - s), y: -s, s,
+    v: (kind === 'poop' ? 2 + Math.random() * 2 * level : 2.2) * D.speed,
+    rot: Math.random() * 6, vr: (Math.random() - .5) * .15, wob: Math.random() * 6 });
+}
+
+function update() {
+  const D = DIFF[diff];
+  const level = 1 + score / D.ramp;
+
+  // 이동 (가속/관성)
+  let ax = 0;
+  if (keys.ArrowLeft) ax -= 1.2;
+  if (keys.ArrowRight) ax += 1.2;
+  if (touchX !== null) ax += Math.max(-1.2, Math.min(1.2, (touchX - player.x) * .05));
+  player.vx = (player.vx + ax) * .82;
+  player.x = Math.max(player.r, Math.min(W - player.r, player.x + player.vx));
+  if (Math.abs(player.vx) > 2 && t % 3 === 0)
+    parts.push({ x: player.x, y: player.y + 18, vx: -player.vx * .2, vy: 1, life: .6, color: '#ffffff88', s: 3 });
+
+  if (Math.random() < .035 * level * D.spawn) spawn(level, D);
+
+  for (const o of things) {
+    o.y += o.v; o.rot += o.vr;
+    if (o.kind !== 'poop') o.x += Math.sin(t * .05 + o.wob) * .8;
+    const dx = o.x - player.x, dy = o.y - player.y, hitR = o.s * .4 + player.r * .8;
+    if (dx * dx + dy * dy < hitR * hitR) {
+      o.dead = true;
+      if (o.kind === 'star') {
+        combo++; const pts = 50 * Math.min(combo, 5);
+        score += pts; burst(o.x, o.y, '#ffd166', 16); popText(o.x, o.y, '+' + pts + (combo > 1 ? ' x' + Math.min(combo, 5) : ''), '#ffd166');
+        beep(880 + combo * 80, .1, 'triangle', .06);
+      } else if (o.kind === 'heart') {
+        lives = Math.min(lives + 1, 5); burst(o.x, o.y, '#ff6b9d', 18); popText(o.x, o.y, '목숨 +1', '#ff6b9d');
+        beep(523, .1, 'triangle', .06); setTimeout(() => beep(784, .15, 'triangle', .06), 90);
+      } else if (o.kind === 'shield') {
+        shield = 300; burst(o.x, o.y, '#7bdff2', 20); popText(o.x, o.y, '무적!', '#7bdff2');
+        beep(400, .3, 'sawtooth', .04, 1200);
+      } else if (shield > 0) {
+        burst(o.x, o.y, '#7bdff2', 10); popText(o.x, o.y, '튕김!', '#7bdff2'); score += 10; beep(1200, .05);
+      } else if (player.hurt <= 0) {
+        lives--; combo = 0; player.hurt = 90; shake = 14; flash = 1;
+        burst(o.x, o.y, '#a0522d', 24, 6); beep(150, .3, 'sawtooth', .08, 50);
+        if (lives <= 0) {
+          running = false; over = true; bestBy[diff] = Math.max(bestBy[diff], score);
+          lockButtons(false); burst(player.x, player.y, '#ff6b9d', 40, 7);
+          [400, 300, 200].forEach((f, i) => setTimeout(() => beep(f, .2, 'square', .06), i * 150));
+        }
+      } else o.dead = false;
+    }
+    if (o.y > H + 30) { o.dead = true; if (o.kind === 'star') combo = 0; }
+  }
+  things = things.filter(o => !o.dead);
+  if (player.hurt > 0) player.hurt--;
+  if (shield > 0) shield--;
+  score++;
+}
+
+function updateFx() {
+  for (const p of parts) { p.x += p.vx; p.y += p.vy; p.vy += .15; p.life -= .025; }
+  parts = parts.filter(p => p.life > 0);
+  for (const x of texts) { x.y -= 1; x.life -= .02; }
+  texts = texts.filter(x => x.life > 0);
+  for (const s of stars) { s.y += s.v * (running ? 2 : .5); if (s.y > H) { s.y = 0; s.x = Math.random() * W; } }
+  shake *= .85; flash *= .9;
+}
+
+function emoji(e, x, y, size, rot = 0) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(rot);
+  ctx.font = size + 'px "Segoe UI Emoji","Apple Color Emoji","Noto Color Emoji",sans-serif';
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(e, 0, 0); ctx.restore();
+}
+
+function draw() {
+  ctx.save();
+  if (shake > .5) ctx.translate((Math.random() - .5) * shake, (Math.random() - .5) * shake);
+
+  // 배경
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#1a1438'); g.addColorStop(1, '#3a2560');
+  ctx.fillStyle = g; ctx.fillRect(-20, -20, W + 40, H + 40);
+  for (const s of stars) { ctx.fillStyle = `rgba(255,255,255,${.3 + s.s * .25})`; ctx.fillRect(s.x, s.y, s.s, s.s); }
+  ctx.fillStyle = '#2a1f4d'; ctx.fillRect(0, H - 22, W, 22);
+  ctx.fillStyle = '#5ad17a'; ctx.fillRect(0, H - 22, W, 4);
+
+  // 아이템/똥
+  const icon = { poop: '💩', star: '⭐', heart: '❤️', shield: '🛡️' };
+  for (const o of things) {
+    if (o.kind !== 'poop') { ctx.fillStyle = 'rgba(255,255,200,.15)'; ctx.beginPath(); ctx.arc(o.x, o.y, o.s * .8, 0, 7); ctx.fill(); }
+    emoji(icon[o.kind], o.x, o.y, o.s, o.kind === 'poop' ? o.rot : Math.sin(t * .1) * .2);
+  }
+
+  // 플레이어
+  if (player && !(over) && (player.hurt <= 0 || Math.floor(t / 5) % 2)) {
+    const tilt = player.vx * .04, bob = running ? Math.sin(t * .3) * 2 : 0;
+    if (shield > 0 && (shield > 60 || t % 8 < 4)) {
+      ctx.strokeStyle = '#7bdff2'; ctx.lineWidth = 3; ctx.shadowColor = '#7bdff2'; ctx.shadowBlur = 15;
+      ctx.beginPath(); ctx.arc(player.x, player.y + bob, 30 + Math.sin(t * .2) * 2, 0, 7); ctx.stroke();
+      ctx.shadowBlur = 0;
+    }
+    emoji(player.hurt > 0 ? '😵' : (shield > 0 ? '😎' : '🐱'), player.x, player.y + bob, 40, tilt);
+  }
+
+  for (const p of parts) { ctx.globalAlpha = Math.max(p.life, 0); ctx.fillStyle = p.color; ctx.fillRect(p.x, p.y, p.s, p.s); }
+  ctx.globalAlpha = 1;
+  ctx.textAlign = 'center'; ctx.font = 'bold 18px sans-serif';
+  for (const x of texts) { ctx.globalAlpha = x.life; ctx.fillStyle = x.color; ctx.fillText(x.txt, x.x, x.y); }
+  ctx.globalAlpha = 1;
+  ctx.restore();
+
+  if (flash > .05) { ctx.fillStyle = `rgba(255,60,60,${flash * .35})`; ctx.fillRect(0, 0, W, H); }
+
+  // HUD
+  ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.fillRect(0, 0, W, 34);
+  ctx.font = 'bold 16px sans-serif'; ctx.textBaseline = 'middle'; ctx.fillStyle = '#fff';
+  ctx.textAlign = 'left'; ctx.fillText('점수 ' + (score || 0), 10, 17);
+  ctx.textAlign = 'center'; ctx.font = '14px sans-serif'; ctx.fillText(DIFF[diff].name + '  최고 ' + bestBy[diff], W / 2, 17);
+  ctx.textAlign = 'right'; ctx.font = '16px sans-serif';
+  ctx.fillText('❤️'.repeat(Math.max(lives || 0, 0)), W - 8, 17);
+  if (combo > 1 && running) { ctx.textAlign = 'left'; ctx.fillStyle = '#ffd166'; ctx.font = 'bold 14px sans-serif'; ctx.fillText('⭐ 콤보 x' + Math.min(combo, 5), 10, 48); }
+  ctx.textBaseline = 'alphabetic';
+
+  if (!running) {
+    ctx.fillStyle = 'rgba(10,5,30,.6)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
+    const y = H / 2 + Math.sin(t * .05) * 6;
+    if (over) {
+      emoji('😵', W / 2, y - 90, 60);
+      ctx.font = 'bold 32px sans-serif'; ctx.fillStyle = '#ff6b9d'; ctx.fillText('게임 오버!', W / 2, y - 25);
+      ctx.font = '20px sans-serif'; ctx.fillStyle = '#fff'; ctx.fillText('점수 ' + score, W / 2, y + 10);
+      if (score >= bestBy[diff] && score > 0) { ctx.fillStyle = '#ffd166'; ctx.fillText('🏆 최고 기록!', W / 2, y + 40); }
+    } else {
+      emoji('🐱', W / 2, y - 90, 64);
+      ctx.font = 'bold 22px sans-serif'; ctx.fillText('하늘에서 떨어지는 💩를 피하세요!', W / 2, y - 25);
+      ctx.font = '15px sans-serif'; ctx.fillStyle = '#ccc';
+      ctx.fillText('⭐ 연속으로 먹으면 콤보 점수 · 목숨 3개', W / 2, y + 5);
+    }
+    ctx.font = 'bold 17px sans-serif'; ctx.fillStyle = Math.floor(t / 30) % 2 ? '#ffd166' : '#fff';
+    ctx.fillText('스페이스 또는 탭하여 시작', W / 2, y + 80);
+    ctx.font = '13px sans-serif'; ctx.fillStyle = '#aaa'; ctx.fillText('1 · 2 · 3 키로 난이도 변경', W / 2, y + 105);
+  }
+}
+
+function loop() { t++; if (running) update(); updateFx(); draw(); requestAnimationFrame(loop); }
+
+addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if (e.code === 'Space') { e.preventDefault(); if (!running) reset(); }
+  const map = { '1': 'easy', '2': 'normal', '3': 'hard' };
+  if (map[e.key]) setDiff(map[e.key]);
+});
+addEventListener('keyup', e => keys[e.key] = false);
+function setTouch(e) { const r = c.getBoundingClientRect(); touchX = (e.clientX - r.left) * (W / r.width); }
+c.addEventListener('pointerdown', e => { if (!running) reset(); setTouch(e); });
+c.addEventListener('pointermove', e => { if (e.buttons || e.pointerType === 'touch') setTouch(e); });
+addEventListener('pointerup', () => touchX = null);
+
+player = { x: W / 2, y: H - 50, vx: 0, r: 20, hurt: 0 };
+things = []; parts = []; texts = []; score = 0; lives = 3; shield = 0; combo = 0; shake = 0; flash = 0;
+loop();
+</script>
+</body>
+</html>
